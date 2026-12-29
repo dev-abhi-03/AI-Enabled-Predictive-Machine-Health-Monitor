@@ -1,0 +1,217 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_ADXL345_U.h>
+#include <Adafruit_INA219.h>
+#include <DHT.h>
+
+//================ Pins & Sensors ==================
+#define DHTPIN 4
+#define DHTTYPE DHT11
+#define BUZZER_PIN 26
+#define RELAY_PIN 27
+
+// RELAY LOGIC CONFIGURATION
+// Standard ESP32 Relay modules trip on LOW. Change these if yours is Active-HIGH.
+#define RELAY_CUT_POWER HIGH   // Set HIGH to open relay and stop motor
+#define RELAY_RUN_POWER LOW    // Set LOW to close relay and run motor
+
+// Shared State Variables (Marked volatile for FreeRTOS task access)
+volatile bool machineLocked = false;
+volatile bool autoFaultDetected = false;
+
+DHT dht(DHTPIN, DHTTYPE);
+Adafruit_ADXL345_Unified accel(12345);
+Adafruit_INA219 ina219;
+
+//================ WiFi & MQTT =====================
+const char* ssid = "Abhishek";
+const char* password = "abhishek";
+const char* mqtt_server = "broker.hivemq.com";
+const int mqtt_port = 1883;
+const char* mqtt_topic = "machinehealth/esp32/data";
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+//================ Shared Variables ================
+volatile float vibration = 0;
+volatile float current_mA = 0;
+volatile float temperature = 0;
+
+//================ WiFi Setup ======================
+void setupWiFi() {
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.localIP());
+}
+
+//================ MQTT Callback ===================
+void callback(char* topic, byte* payload, unsigned int length) {
+  String messageTemp;
+  for (int i = 0; i < length; i++) {
+    messageTemp += (char)payload[i];
+  }
+  
+  Serial.print("Message arrived on topic [");
+  Serial.print(topic);
+  Serial.print("]: ");
+  Serial.println(messageTemp);
+
+  if (String(topic) == "machine/control") {
+    // 1. MANUAL STOP COMMAND FROM DASHBOARD
+    if (messageTemp == "STOP_MACHINE") {
+      Serial.println("🚨 MANUAL OVERRIDE: STOP COMMAND RECEIVED FROM DASHBOARD!");
+      machineLocked = true; 
+    }
+    // 2. MANUAL RESET / START COMMAND FROM DASHBOARD
+    else if (messageTemp == "START_MACHINE") {
+      Serial.println("🟢 MANUAL OVERRIDE: SYSTEM RESET RECEIVED FROM DASHBOARD!");
+      autoFaultDetected = false; // Reset local hardware fault latch
+      machineLocked = false;    // Unlock the relay
+    }
+  }
+}
+
+//================ MQTT Setup ======================
+void reconnectMQTT() {
+  while (!client.connected()) {
+    Serial.print("Connecting to MQTT...");
+    String clientId = "ESP32_" + String(random(0xffff), HEX);
+
+    if (client.connect(clientId.c_str(), NULL, NULL, "machinehealth/status", 1, true, "ESP32 disconnected")) {
+      Serial.println("Connected to broker");
+      client.publish("machinehealth/status", "ESP32 connected", true);
+      client.subscribe("machine/control");
+    } else {
+      Serial.print("Failed, state=");
+      Serial.println(client.state());
+      delay(3000);
+    }
+  }
+}
+
+//================ FreeRTOS Tasks ==================
+
+// Task 1: Sensor Reading
+void sensorTask(void * parameter) {
+  for (;;) {
+    sensors_event_t event;
+    accel.getEvent(&event);
+    float raw_vib = sqrt(event.acceleration.x * event.acceleration.x +
+                         event.acceleration.y * event.acceleration.y +
+                         event.acceleration.z * event.acceleration.z);
+    vibration = abs(raw_vib - 9.81);
+
+    current_mA = ina219.getCurrent_mA();
+    float t = dht.readTemperature();
+    temperature = isnan(t) ? 0 : t;
+
+    vTaskDelay(500 / portTICK_PERIOD_MS); // Sample every 500ms
+  }
+}
+
+// Task 2: Health, Safety Thresholds & Actuator Automation
+void healthTask(void * parameter) {
+  for (;;) {
+    // Automatic Critical Threshold Evaluation
+    bool criticalFault = (vibration >= 5.0) || (current_mA >= 1500.0) || (temperature >= 50.0);
+    bool warningFault  = (vibration >= 2.0 && vibration < 5.0) || 
+                         (current_mA >= 800.0 && current_mA < 1500.0) || 
+                         (temperature >= 40.0 && temperature < 50.0);
+
+    // Auto-latch critical faults
+    if (criticalFault) {
+      autoFaultDetected = true;
+    }
+
+    // ACTUATOR EXECUTION
+    if (machineLocked || autoFaultDetected) {
+      // 🚨 CRITICAL / MANUAL STOP CONDITION
+      digitalWrite(RELAY_PIN, RELAY_CUT_POWER); // Cuts power to motor
+      digitalWrite(BUZZER_PIN, HIGH);            // Sounds buzzer continuously
+    } 
+    else if (warningFault) {
+      // ⚠️ WARNING CONDITION (Machine keeps running, buzzer alerts operator)
+      digitalWrite(RELAY_PIN, RELAY_RUN_POWER);
+      digitalWrite(BUZZER_PIN, HIGH);
+    } 
+    else {
+      // 🟢 NORMAL OPERATING CONDITION
+      digitalWrite(RELAY_PIN, RELAY_RUN_POWER);
+      digitalWrite(BUZZER_PIN, LOW);
+    }
+
+    vTaskDelay(200 / portTICK_PERIOD_MS); // Execute high-priority loop every 200ms
+  }
+}
+
+// Task 3: MQTT Telemetry Publishing
+void mqttTask(void * parameter) {
+  for (;;) {
+    if (!client.connected()) reconnectMQTT();
+    client.loop();
+
+    String payload = "{";
+    payload += "\"time\":" + String(millis());
+    payload += ",\"vibration\":" + String(vibration, 2);
+    payload += ",\"current\":" + String(current_mA, 2);
+    payload += ",\"temperature\":" + String(temperature, 2);
+    payload += ",\"locked\":" + String(machineLocked || autoFaultDetected ? "true" : "false");
+    payload += "}";
+
+    client.publish(mqtt_topic, payload.c_str(), true);
+
+    vTaskDelay(1000 / portTICK_PERIOD_MS); // Publish data every 1s
+  }
+}
+
+// Task 4: Serial Debugging Output
+void debugTask(void * parameter) {
+  for (;;) {
+    Serial.println("====================================");
+    Serial.print("Vibration : "); Serial.print(vibration); Serial.println(" g");
+    Serial.print("Current   : "); Serial.print(current_mA); Serial.println(" mA");
+    Serial.print("Temp      : "); Serial.print(temperature); Serial.println(" °C");
+    Serial.print("State     : "); Serial.println((machineLocked || autoFaultDetected) ? "🚨 LOCKED (STOPPED)" : "🟢 RUNNING");
+    Serial.println("====================================");
+    vTaskDelay(2000 / portTICK_PERIOD_MS);
+  }
+}
+
+//================ Setup ===========================
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(RELAY_PIN, OUTPUT);
+
+  // Initialize safe default state (Motor RUNNING, Buzzer OFF)
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(RELAY_PIN, RELAY_RUN_POWER);
+  
+  Wire.begin();
+  dht.begin();
+  accel.begin();
+  accel.setRange(ADXL345_RANGE_16_G);
+  ina219.begin();
+
+  setupWiFi();
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback); 
+
+  // Create FreeRTOS tasks with proper priorities
+  xTaskCreate(sensorTask, "Sensor Task", 4096, NULL, 2, NULL);
+  xTaskCreate(healthTask, "Health Task", 4096, NULL, 3, NULL);
+  xTaskCreate(mqttTask,   "MQTT Task",   4096, NULL, 4, NULL);
+  xTaskCreate(debugTask,  "Debug Task",  2048, NULL, 1, NULL);
+}
+
+void loop() {
+  // Empty — FreeRTOS scheduler manages execution
+}
